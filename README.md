@@ -1,6 +1,6 @@
 # Veille offres PO / Chef de projet - Nantes
 
-Collecte quotidienne des offres sur trois sources (France Travail, APEC,
+Collecte quotidienne des offres sur deux sources (France Travail,
 HelloWork), dedoublonnage, filtrage objectif, puis scoring et synthese par
 Claude.
 
@@ -79,7 +79,7 @@ Deux consequences a connaitre :
 ## Installation
 
 ```bash
-pip install requests pyyaml beautifulsoup4
+python3 -m pip install -r requirements.txt
 ```
 
 ## 1. Credentials France Travail
@@ -109,45 +109,32 @@ Details techniques verifies :
 
 Un HTTP 204 signifie zero resultat, pas une erreur. Le script le gere.
 
-## 2. Adaptateur APEC
+## 2. APEC : retiree le 2026-11-30
 
-**Point de fragilite assume.** L'APEC n'expose pas d'API publique
-documentee. Le script cible l'endpoint interne du front :
+L'APEC etait collectee via l'endpoint interne de son front
+(`POST /cms/webservices/rechercheOffre`), sans API publique. Depuis le
+2026-10-23, tout le site est protege par DataDome : 403 et page captcha
+jusque sur `robots.txt`. Contourner cette protection est exclu.
 
-```
-POST https://www.apec.fr/cms/webservices/rechercheOffre
-```
+Voies legitimes verifiees le 2026-11-30, sans resultat :
 
-Je n'ai pas pu verifier ni la structure exacte du payload, ni les
-identifiants de filtres (`typesContrat`), ni le nom des champs de reponse.
-Ce que contient `collecte_apec()` est une hypothese construite sur la
-forme habituelle de cet endpoint.
+- **API officielle APEC** : aucune. L'APEC ne publie aucune API sur
+  data.gouv.fr ; sa diffusion vers des tiers passe par l'abonnement ADEP,
+  reserve aux recruteurs et editeurs d'ATS qui publient des offres, pas a
+  la lecture.
+- **API France Travail** : elle relaie les offres de nombreux partenaires
+  (Meteojob, Indeed, Directemploi, Ouest-France, PMEJob...), mais aucune
+  offre d'origine APEC sur 31 jours de "chef de projet" autour de Nantes.
 
-**Verifie le 22/08/2026 :** le payload envoyait aussi un filtre
-`typesConvention` (codes de convention collective devines, non
-documentes). Il excluait silencieusement des offres CDI legitimes —
-confirme en comparant les resultats avec et sans ce filtre sur une
-recherche "product owner" (22 offres avec le filtre, 31 sans, dont des
-offres Product Owner reelles absentes a tort). Le filtre a ete retire ;
-seul `typesContrat` (CDI) reste applique.
-
-Premiere execution : lance `python veille.py --source apec --verbose`.
-
-- Si des offres remontent : rien a faire.
-- Si le script signale un echec : ouvre les DevTools sur une recherche APEC
-  reelle, onglet Network, copie la requete XHR de recherche, et donne-la moi.
-  Corriger l'adaptateur prend cinq minutes une fois la requete connue.
-
-Le script traite l'echec APEC sans planter : la collecte France Travail se
-poursuit et l'erreur est remontee dans le champ `erreurs` du JSON, que la
-routine doit afficher en tete de synthese.
-
-Prevoir que cet endpoint casse une a deux fois par an.
+L'adaptateur a donc ete supprime (il reste dans l'historique git). Une
+partie des offres cadres APEC est de toute facon multidiffusee sur
+HelloWork ou France Travail. A reevaluer si l'APEC leve DataDome ou ouvre
+une API.
 
 ## 3. Adaptateur HelloWork
 
-HelloWork non plus n'expose pas d'API publique documentee, mais
-contrairement a l'APEC sa page de resultats est rendue cote serveur
+HelloWork n'expose pas d'API publique documentee, mais sa page de
+resultats est rendue cote serveur
 (Rails/Turbo) : les offres sont directement dans le HTML retourne par
 `GET https://www.hellowork.com/fr-fr/emploi/recherche.html?k=...`. Pas
 d'endpoint interne a reverse-engineer, mais un parsing HTML (BeautifulSoup)
@@ -176,39 +163,42 @@ les offres deja retenues par les filtres durs (titre/lieu/salaire, tous
 disponibles depuis la liste) — pour limiter le nombre de requetes
 supplementaires a ce qui compte vraiment.
 
-Contrairement a France Travail et l'APEC, HelloWork n'offre pas de vrai
-filtre par anciennete cote source (`d=all` est utilise systematiquement) :
-comme pour l'APEC, c'est `state/vues.json` qui evite de re-presenter une
+La description est lue dans les sections "Les missions du poste" et "Le
+profil recherche", ou "Detail du poste" pour les fiches de grands comptes
+(Onepoint, CGI, Thales...). Une fiche dont aucune section n'est reconnue
+produit un avertissement dans le JSON : c'est le signe qu'HelloWork a
+introduit une nouvelle mise en page, a ajouter dans `hw_fetch_detail`.
+
+Contrairement a France Travail, HelloWork n'offre pas de vrai filtre par
+anciennete cote source (`d=all` est utilise systematiquement) : c'est
+`state/vues.json` qui evite de re-presenter une
 offre deja vue d'un jour sur l'autre. **La toute premiere execution va donc
 remonter un gros volume d'offres** (tout l'historique disponible sans
 filtre de date), qui se tarira des le lendemain.
 
 Premiere execution : lance `python veille.py --source hellowork --verbose`.
-Meme methode qu'avec l'APEC en cas d'echec : ouvre une recherche HelloWork
+En cas d'echec : ouvre une recherche HelloWork
 reelle dans un navigateur, verifie via DevTools ou Affichage du code source
 ce qui a change, et donne-le moi.
 
 ## 4. Routine
 
-Claude Code Desktop, sidebar **Routines**, **New routine**, type **Local**.
-Dossier : `C:\Users\letra\dev\OFFRES EMPLOI` (deplace hors de tout dossier
-synchronise par Google Drive, pour eviter tout conflit entre git et un
-client de synchronisation cloud). Frequence : jours ouvres, 7h00.
-Prompt : le contenu de `PROMPT_ROUTINE.md`.
+Routine Cloud, jours ouvres, 4h00, environnement "Veille Offres d'Emploi"
+(credentials France Travail en variables d'environnement). Le champ
+Instructions ne contient pas le prompt lui-meme mais une consigne de lire
+`PROMPT_ROUTINE.md` dans le depot (texte exact en tete de ce fichier) :
+une copie collee avait diverge sans qu'on le voie. Toute modification
+committee de `PROMPT_ROUTINE.md` s'applique donc des l'execution suivante.
 
-Le toggle worktree n'est pas utile ici : la routine ne modifie pas de code
-source, elle ecrit dans `out/` et `state/`, puis committe.
+La routine pousse sur une branche dediee puis fusionne elle-meme la pull
+request (voir `PROMPT_ROUTINE.md`, etape 6).
 
-**A verifier avant de faire confiance a la routine :** qu'elle dispose bien
-des droits de push sur le depot, pas seulement de lecture/clone. Un echec
-de `git push` est gere sans planter (voir `PROMPT_ROUTINE.md`, etape 6),
-mais autant le confirmer par un test avant de compter dessus.
-
-**Limite connue de ce type (Local) :** contrairement a une routine Cloud,
-une tache planifiee locale respecte les regles de permission du projet et
-peut redemander une autorisation manuelle a chaque execution (commandes
-bash, ecritures de fichiers, git push). Migration vers une routine Cloud
-envisagee pour supprimer ce besoin — non encore faite.
+**Executions manquees.** L'historique git montre des trous (aucune
+execution entre le 2026-11-20 et le 2026-11-30). La fenetre France Travail
+(`anciennete_jours`, 14 jours) est dimensionnee pour les absorber ; au-dela,
+les offres publiees pendant le trou sont perdues pour France Travail.
+Verifier l'historique des executions de la routine sur claude.ai si un
+trou se reproduit.
 
 ## 5. Reglage
 
@@ -249,7 +239,7 @@ pousse ce matin-la.
 
 ## Limites connues
 
-- **Couverture.** Meme avec les trois sources, certaines offres (jobboards
+- **Couverture.** Avec deux sources seulement (APEC retiree), certaines offres (jobboards
   de niche, sites carriere d'entreprise) restent hors radar.
 - **Le dedoublonnage inter-sources** repose sur titre + entreprise
   normalises. Une meme offre publiee sous deux intitules differents passera

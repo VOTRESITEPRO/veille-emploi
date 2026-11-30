@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """
-Collecte des offres BA / PO sur Nantes depuis France Travail, l'APEC et
-HelloWork.
+Collecte des offres BA / PO sur Nantes depuis France Travail et HelloWork.
+
+L'APEC a ete retiree le 2026-11-30 : son site entier est protege par
+DataDome (403 + captcha jusque sur robots.txt) depuis le 2026-10-23, et
+aucune voie d'acces officielle n'existe (pas d'API publique, et l'API
+France Travail ne relaie pas ses offres). L'ancien adaptateur reste dans
+l'historique git si la situation change.
 
 Le script ne juge pas les offres : il collecte, dedoublonne, applique des
 filtres objectifs (contrat, departement, salaire plancher, titres exclus)
@@ -13,7 +18,7 @@ Usage :
     python veille.py --source ft      # une seule source
     python veille.py --no-state       # ignore l'historique (retest)
     python veille.py --fusionne       # fusionne les doublons inter-sources
-                                       # du jour (a lancer apres les 3
+                                       # du jour (a lancer apres les
                                        # collectes --source)
     python veille.py --verbose
 """
@@ -42,13 +47,7 @@ DATA_DIR = BASE / "data"
 FT_TOKEN_URL = "https://entreprise.francetravail.fr/connexion/oauth2/access_token"
 FT_SEARCH_URL = "https://api.francetravail.io/partenaire/offresdemploi/v2/offres/search"
 
-# ATTENTION : l'APEC n'expose pas d'API publique documentee. L'URL ci-dessous
-# correspond a l'endpoint interne utilise par le front. Elle peut changer sans
-# preavis. Voir README, section "Adaptateur APEC".
-APEC_SEARCH_URL = "https://www.apec.fr/cms/webservices/rechercheOffre"
-
-# HelloWork non plus n'expose pas d'API publique, mais contrairement a l'APEC
-# la page de resultats est rendue cote serveur (Rails/Turbo) : les offres
+# HelloWork n'expose pas d'API publique, mais la page de resultats est rendue cote serveur (Rails/Turbo) : les offres
 # sont directement dans le HTML, pas besoin de reverse-engineer un endpoint
 # interne. Voir README, section "Adaptateur HelloWork".
 HW_BASE = "https://www.hellowork.com"
@@ -59,6 +58,16 @@ UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
 
 VERBOSE = False
+
+# Incidents partiels d'une collecte (une page ou une fiche en echec) : la
+# source n'est pas en panne, mais la collecte est incomplete. Ecrits dans le
+# champ "avertissements" du JSON, que la routine reporte dans la synthese.
+AVERTISSEMENTS = []
+
+
+def avertir(msg):
+    AVERTISSEMENTS.append(msg)
+    print(f"[AVERTISSEMENT] {msg}", file=sys.stderr)
 
 
 def log(*a):
@@ -93,15 +102,14 @@ def mots_titre(offre):
 def cle_dedoublon(offre):
     """
     Cle de rapprochement inter-sources. Une meme offre diffusee sur FT et
-    l'APEC n'a pas le meme identifiant : on rapproche sur titre + entreprise.
+    HelloWork n'a pas le meme identifiant : on rapproche sur titre + entreprise.
     Les mots vides du titre sont retires pour absorber les variantes
     ("Product Owner H/F" vs "Product Owner (H/F) - Nantes").
     """
     mots = mots_titre(offre)
     entreprise = slug(offre.get("entreprise"))
     if not entreprise:
-        # L'APEC ne renvoie pas le nom de l'entreprise dans les resultats de
-        # recherche : sans repli, deux offres distinctes partageant un
+        # Entreprise absente (offre anonyme ou confidentielle) : sans repli, deux offres distinctes partageant un
         # intitule generique ("Product Owner F/H") fusionneraient a tort.
         entreprise = f"{offre.get('source')}:{offre.get('id_source')}"
     return f"{' '.join(sorted(mots))}|{entreprise}"
@@ -117,7 +125,7 @@ def ville(lieu):
 def _similaires(a, b, cfg):
     """
     Deux offres sont-elles en realite le meme poste ? Rapprochement possible
-    entre sources differentes (ex. APEC + HelloWork) comme au sein d'une
+    entre sources differentes (ex. France Travail + HelloWork) comme au sein d'une
     meme source (une ESN republie parfois la meme mission sous un second
     id_source).
 
@@ -128,8 +136,8 @@ def _similaires(a, b, cfg):
     seul, deux offres reellement differentes pouvant partager un intitule
     generique ("Product Owner ERP SaaS F/H" chez deux employeurs distincts).
     Seule exception : si l'une des deux descriptions est trop courte pour
-    etre comparee fiablement (extrait APEC vide, fiche HelloWork non
-    recuperee...), on retombe sur le titre strictement identique comme
+    etre comparee fiablement (fiche HelloWork non recuperee,
+    offre France Travail laconique...), on retombe sur le titre strictement identique comme
     seul signal disponible.
     """
     if ville(a.get("lieu")) != ville(b.get("lieu")):
@@ -293,8 +301,13 @@ def collecte_ft(cfg):
         )
     token = ft_token(cid, csec)
     req = cfg["requete"]
-    depuis = (datetime.now(timezone.utc)
-              - timedelta(days=req.get("anciennete_jours", 3)))
+    # Fenetre comptee en jours entiers (depuis minuit UTC) : une fenetre
+    # glissante a l'heure pres excluait les offres creees le matin du
+    # premier jour. Elle doit couvrir l'intervalle entre deux executions
+    # reussies de la routine (qui en saute parfois plusieurs jours) ;
+    # state/vues.json evite de toute facon de re-presenter une offre deja vue.
+    depuis = (datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
+              - timedelta(days=req.get("anciennete_jours", 14)))
 
     resultats, vus_ids = [], set()
     for mot in req["mots_cles"]:
@@ -356,74 +369,7 @@ def collecte_ft(cfg):
 
 
 # --------------------------------------------------------------------------
-# Source 2 : APEC (endpoint interne, non contractuel)
-# --------------------------------------------------------------------------
-
-def collecte_apec(cfg):
-    req = cfg["requete"]
-    session = requests.Session()
-    session.headers.update({
-        "User-Agent": UA,
-        "Content-Type": "application/json",
-        "Accept": "application/json",
-        "Referer": "https://www.apec.fr/candidat/recherche-emploi.html",
-    })
-
-    resultats, vus_ids = [], set()
-    for mot in req["mots_cles"]:
-        payload = {
-            "lieux": [str(req.get("departement", "44"))],
-            "fonctions": [],
-            "motsCles": mot,
-            "typesContrat": ["101888"],   # CDI
-            "sorts": [{"type": "SCORE", "direction": "DESCENDING"}],
-            "pagination": {"range": 50, "startIndex": 0},
-            "activeFiltre": True,
-        }
-        try:
-            r = session.post(APEC_SEARCH_URL, json=payload, timeout=30)
-            r.raise_for_status()
-            data = r.json()
-        except (requests.RequestException, json.JSONDecodeError) as e:
-            print(f"[APEC] echec sur '{mot}' : {e}", file=sys.stderr)
-            print("[APEC] l'endpoint interne a probablement change. "
-                  "Voir README, section 'Adaptateur APEC'.", file=sys.stderr)
-            return resultats
-
-        offres = data.get("resultats", []) or data.get("resultatRecherche", [])
-        log(f"APEC '{mot}' : {len(offres)} resultats")
-
-        for o in offres:
-            oid = o.get("numeroOffre") or o.get("id")
-            if not oid or oid in vus_ids:
-                continue
-            vus_ids.add(oid)
-            resultats.append({
-                "source": "apec",
-                "id_source": str(oid),
-                "titre": o.get("intitule") or o.get("intituleOffre"),
-                "entreprise": o.get("nomCommercialEtablissement") or o.get("entreprise"),
-                "lieu": o.get("lieuTexte") or o.get("lieu"),
-                "code_postal": None,
-                "date_publication": o.get("datePublication"),
-                "type_contrat": o.get("libelleTypeContrat"),
-                "experience": o.get("libelleNiveauExperience"),
-                "qualification": "Cadre",
-                "salaire_libelle": o.get("salaireTexte"),
-                "salaire_min": o.get("salaireMin"),
-                "salaire_max": o.get("salaireMax"),
-                "teletravail": o.get("libelleTeletravail"),
-                "url": f"https://www.apec.fr/candidat/recherche-emploi.html/emploi/detail-offre/{oid}",
-                "description": o.get("texteOffre") or o.get("descriptifMission"),
-                "competences": [],
-                "mot_cle_declencheur": mot,
-            })
-        time.sleep(1.2)
-    return resultats
-
-
-# --------------------------------------------------------------------------
-# Source 3 : HelloWork (page de resultats rendue cote serveur, sans API)
+# Source 2 : HelloWork (page de resultats rendue cote serveur, sans API)
 # --------------------------------------------------------------------------
 
 def hw_salaire_annuel(libelle):
@@ -548,7 +494,10 @@ def hw_fetch_detail(url):
     r.raise_for_status()
     soup = BeautifulSoup(r.text, "html.parser")
 
-    sections_voulues = {"Les missions du poste", "Le profil recherché"}
+    # Les fiches des grands comptes (Onepoint, CGI, Thales...) regroupent tout
+    # sous "Détail du poste" au lieu des deux sections habituelles.
+    sections_voulues = {"Les missions du poste", "Le profil recherché",
+                        "Détail du poste", "Description du poste"}
     blocs = []
     for section in soup.find_all("section"):
         h2 = section.find("h2")
@@ -616,7 +565,7 @@ def collecte_hellowork(cfg):
             try:
                 offres_page, soup = hw_collecte_page(url)
             except requests.RequestException as e:
-                print(f"[HelloWork] echec sur '{mot}' (page {page}) : {e}", file=sys.stderr)
+                avertir(f"hellowork : echec recherche '{mot}' page {page} : {e}")
                 break
             if page == 1:
                 total_pages = hw_nb_pages(soup)
@@ -721,10 +670,11 @@ def fusionner_fichiers_du_jour(cfg):
               f"(lance d'abord les collectes --source)", file=sys.stderr)
         sys.exit(1)
 
-    offres, erreurs = [], []
+    offres, erreurs, avertissements = [], [], []
     for f in fichiers:
         d = json.loads(f.read_text(encoding="utf-8"))
         erreurs += d.get("erreurs", [])
+        avertissements += d.get("avertissements", [])
         offres += d.get("offres", [])
 
     seuils = cfg.get("dedoublonnage_inter_sources", {})
@@ -739,6 +689,7 @@ def fusionner_fichiers_du_jour(cfg):
     sortie = {
         "genere_le": datetime.now(timezone.utc).isoformat(),
         "erreurs": erreurs,
+        "avertissements": avertissements,
         "stats": {
             "offres_avant_fusion": len(offres),
             "offres_apres_fusion": len(fusionnees),
@@ -756,7 +707,7 @@ def fusionner_fichiers_du_jour(cfg):
 def main():
     global VERBOSE
     ap = argparse.ArgumentParser()
-    ap.add_argument("--source", choices=["ft", "apec", "hellowork", "all"], default="all")
+    ap.add_argument("--source", choices=["ft", "hellowork", "all"], default="all")
     ap.add_argument("--no-state", action="store_true",
                     help="ignore l'historique et ressort toutes les offres")
     ap.add_argument("--fusionne", action="store_true",
@@ -780,13 +731,6 @@ def main():
         except Exception as e:
             erreurs.append(f"france_travail : {e}")
             print(f"[ERREUR] France Travail : {e}", file=sys.stderr)
-
-    if args.source in ("apec", "all"):
-        try:
-            brut += collecte_apec(cfg)
-        except Exception as e:
-            erreurs.append(f"apec : {e}")
-            print(f"[ERREUR] APEC : {e}", file=sys.stderr)
 
     if args.source in ("hellowork", "all"):
         try:
@@ -841,13 +785,21 @@ def main():
             if detail["date_publication"]:
                 o["date_publication"] = detail["date_publication"]
         except Exception as e:
-            log(f"HelloWork : echec recuperation description {o['url']} : {e}")
+            avertir(f"hellowork : fiche non recuperee {o['url']} : {e}")
             o["description"] = o.get("description") or ""
+            # Echec reseau : on retire l'offre de l'historique pour qu'elle
+            # soit retentee a la prochaine execution au lieu d'etre perdue.
+            state.pop(cle_dedoublon(o), None)
+        else:
+            if not o["description"]:
+                avertir(f"hellowork : fiche sans description reconnue {o['url']} "
+                        f"(structure de page inconnue, voir hw_fetch_detail)")
         time.sleep(0.8)
 
     sortie = {
         "genere_le": maintenant,
         "erreurs": erreurs,
+        "avertissements": AVERTISSEMENTS,
         "stats": {
             "brut": len(brut),
             "apres_dedoublon": len(dedoublonnees),
@@ -863,7 +815,7 @@ def main():
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     jour = datetime.now().strftime("%Y-%m-%d")
     # Suffixe par source : sinon un appel --source ft suivi d'un appel
-    # --source apec le meme jour ecrase le premier fichier (meme nom).
+    # --source hellowork le meme jour ecrase le premier fichier (meme nom).
     suffixe = f"_{args.source}" if args.source != "all" else ""
     chemin = DATA_DIR / f"candidats_{jour}{suffixe}.json"
     chemin.write_text(json.dumps(sortie, ensure_ascii=False, indent=2),
@@ -876,7 +828,7 @@ def main():
     print(str(chemin))
 
     # Echec total de toutes les sources demandees : code de sortie non nul
-    total_sources = 3 if args.source == "all" else 1
+    total_sources = 2 if args.source == "all" else 1
     if len(erreurs) >= total_sources:
         sys.exit(1)
 
