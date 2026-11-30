@@ -35,11 +35,10 @@ requete:
   # Nantes Metropole n'entre pas en compte. Une commune rive sud est
   # exclue meme si elle est dans la Metropole ou a moins de 30 km de
   # Coueron.
-  # L'APEC ne fournit ni code postal ni coordonnees dans ses resultats de
-  # recherche : impossible de calculer un vrai rayon de 30 km. Rejette a
-  # tort quelques communes rive nord qui seraient en realite a moins de
-  # 30 km de Coueron (ex. Vallet, Clisson) ; accepte a tort aucune commune
-  # trop eloignee, ce qui est le sens dans lequel se tromper ici.
+  # Liste fermee plutot qu'un rayon : rejette a tort quelques communes
+  # rive nord qui seraient en realite a moins de 30 km de Coueron (ex.
+  # Vallet, Clisson) ; n'accepte a tort aucune commune trop eloignee, ce
+  # qui est le sens dans lequel se tromper ici.
   communes_proches:
     - "Carquefou"
     - "Coueron"
@@ -60,8 +59,13 @@ requete:
     - "CDI"
   # Ajouter "CDD" ou "MIS" si tu veux elargir.
 
-  # Nombre de jours d'anciennete max d'une offre
-  anciennete_jours: 3
+  # Fenetre de collecte France Travail, en jours entiers. Doit couvrir
+  # l'intervalle entre deux executions reussies de la routine, qui en saute
+  # parfois plusieurs (ex. 2026-11-20 -> 2026-11-30) : a 3 jours, toutes
+  # les offres publiees pendant un trou etaient perdues. Elargir ne cree pas
+  # de doublons, state/vues.json ecarte ce qui a deja ete vu. Garder sous
+  # les 30 jours de retention de vues.json.
+  anciennete_jours: 14
 
 filtres_durs:
   # Une offre qui matche un seul de ces motifs dans son titre est ecartee
@@ -96,9 +100,10 @@ filtres_durs:
 
 # =============================================================
 # Regroupement des doublons inter-sources (mode --fusionne de veille.py).
-# Une meme offre publiee sur deux sources (ex. APEC + HelloWork) n'a ni le
-# meme identifiant ni forcement le meme nom d'entreprise (l'APEC ne le
-# fournit pas) : le rapprochement se fait sur ville + titre + description.
+# Une meme offre publiee sur deux sources (ex. France Travail + HelloWork),
+# ou republiee par une ESN sous un second identifiant, n'a ni le meme
+# identifiant ni forcement le meme libelle d'entreprise : le rapprochement
+# se fait sur ville + titre + description.
 # =============================================================
 dedoublonnage_inter_sources:
   # Similarite de Jaccard minimale entre les mots du titre (hors mots vides)
@@ -114,7 +119,7 @@ dedoublonnage_inter_sources:
 
   # Nombre de caracteres compares au debut de chaque description (la plus
   # courte des deux fixe la fenetre reelle, pour rester equitable face aux
-  # extraits APEC tronques a ~283 caracteres).
+  # descriptions courtes).
   longueur_comparaison_description: 250
 
   # En dessous de cette longueur, une description est jugee trop courte pour

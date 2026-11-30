@@ -1,6 +1,16 @@
 # Prompt de la routine quotidienne
 
-Coller ce texte dans le champ Instructions de la routine Cloud.
+Ne pas copier ce texte dans le champ Instructions de la routine Cloud :
+une copie collée vieillit sans qu'on s'en aperçoive (constaté le
+2026-11-30, la routine tournait encore sur une version sans `--fusionne`
+ni règle ESN). Mettre à la place, mot pour mot, dans le champ
+Instructions :
+
+> Lis le fichier `PROMPT_ROUTINE.md` à la racine du dépôt cloné et exécute
+> les instructions qui suivent sa ligne `---`. Ce fichier fait foi ; en cas
+> d'échec de sa lecture, envoie une notification d'échec et arrête-toi.
+
+Ainsi toute modification committée ici s'applique dès l'exécution suivante.
 Fréquence : jours ouvrés, 4h00. Environnement : Veille Offres d'Emploi
 (dépôt veille-emploi). Persistance via git : `out/` et `state/vues.json`
 sont commités et poussés par la routine elle-même à chaque exécution —
@@ -16,20 +26,40 @@ Le dépôt cloné au démarrage de l'exécution contient déjà `state/vues.json
 tel que laissé par la dernière exécution committée — pas de récupération
 séparée à faire.
 
+Installe les dépendances avec l'interpréteur qui lancera le script (un
+simple `pip install` peut viser un autre Python et faire échouer les
+collectes sur `ModuleNotFoundError`) :
+
+```bash
+python3 -m pip install -q requests pyyaml beautifulsoup4
+```
+
 **2. Collecte**
 
-Lance `python veille.py --source ft`, puis `python veille.py --source apec`,
-puis `python veille.py --source hellowork`. Chaque appel écrit son propre
+Deux sources : France Travail et HelloWork. L'APEC a été retirée le
+2026-11-30 (site entier bloqué par DataDome, aucune voie d'accès
+officielle) : ne la mentionne plus, ni dans la synthèse ni dans la
+notification.
+
+Lance `python3 veille.py --source ft`, puis
+`python3 veille.py --source hellowork`. Chaque appel écrit son propre
 `data/candidats_AAAA-MM-JJ_<source>.json` et met à jour `state/vues.json`
 en local. Note les statistiques affichées par chaque appel.
 
-Si une des trois commandes sort en erreur, ou si le champ `erreurs` de son
+Si une des deux commandes sort en erreur, ou si le champ `erreurs` de son
 JSON n'est pas vide : continue quand même avec les autres sources, et place
 en tête de la synthèse un bloc **PANNE** nommant la source en échec et le
 message d'erreur. Ne masque jamais une source en panne.
 
-Une fois les trois collectes terminées (même si une source est en panne),
-lance `python veille.py --fusionne`. Cette commande ne recollecte rien :
+Le champ `avertissements` du JSON liste les incidents partiels (une page de
+recherche ou une fiche d'offre non récupérée) : la source n'est pas en
+panne mais la collecte est incomplète. Reporte-les en une ligne sous
+l'entête de la synthèse. De même, une source qui répond sans erreur mais
+avec 0 offre brute sur tous les mots-clés est suspecte (panne silencieuse) :
+signale-le sur cette même ligne.
+
+Une fois les deux collectes terminées (même si une source est en panne),
+lance `python3 veille.py --fusionne`. Cette commande ne recollecte rien :
 elle relit les `data/candidats_AAAA-MM-JJ_<source>.json` déjà écrits,
 regroupe les offres qui sont en réalité le même poste publié sur plusieurs
 sources (rapprochement sur ville + titre + description, cf.
@@ -63,15 +93,12 @@ Règles de score :
   probablement dans Nantes ou sa couronne.
 - N'invente pas d'information absente de l'offre. Une donnée non mentionnée
   vaut 0 sur son critère, jamais le bénéfice du doute.
-- Le champ `description` d'une offre APEC est un extrait limité à environ
-  283 caractères (limite structurelle de la source, pas une anomalie) :
-  score quand même sur ce texte court dès lors qu'il permet de juger le
-  rôle et si possible la rémunération. Marque **A VÉRIFIER** uniquement si
-  l'extrait est vide ou trop court pour distinguer le rôle (moins de 100
-  caractères).
 - Le champ `description` d'une offre France Travail est en général complet.
-  Marque **A VÉRIFIER** si moins de 400 caractères, seuil plus exigeant que
-  pour APEC car la source fournit normalement le texte intégral.
+  Marque **A VÉRIFIER** si moins de 400 caractères.
+- Le champ `description` d'une offre HelloWork vient de la fiche de
+  l'offre. S'il est vide (fiche non récupérée ou de structure inconnue, un
+  avertissement le signale), marque **A VÉRIFIER** : ne score jamais sur le
+  titre seul.
 
 Pour chaque offre atteignant le seuil de rétention, construis aussi un
 objet `detail` listant, pour chacun des quatre axes de score, les points
@@ -106,9 +133,7 @@ ainsi :
 - **A traiter aujourd'hui** : offres à 70 et plus, triées par score
   décroissant. Titre, entreprise, lieu, score, tags (employeur · secteur),
   URL, détail des points par axe en une ligne, puis deux à quatre lignes
-  sur l'angle de candidature. Pour une offre APEC, ajoute une mention
-  courte "score basé sur extrait, vérifier la fiche complète avant de
-  candidater". Seule section développée.
+  sur l'angle de candidature. Seule section développée.
 - **A regarder** : offres entre 50 et 69, triées par score décroissant.
   Une ligne chacune : titre, entreprise, score, tags (employeur · secteur),
   URL, motif principal de la décote.
@@ -123,7 +148,13 @@ synthèse — jamais une entrée par source. Ajoute les liens des sources
 secondaires en fin de ligne (ou en fin de bloc pour "A traiter
 aujourd'hui"), après l'URL principale : `(également sur <source> : <url>,
 ...)`. Le libellé `<source>` est celui du champ `source` du doublon
-(`apec`, `france_travail`, `hellowork`).
+(`france_travail`, `hellowork`).
+
+Offre déjà suivie : une offre de cette exécution peut déjà figurer dans le
+pipeline (étape 5), notamment quand elle revient après la purge à 30 jours
+de `state/vues.json`. Garde-la dans la synthèse à sa place, avec la mention
+courte "déjà au suivi (statut <statut>)". Lis donc le pipeline avant
+d'écrire la synthèse.
 
 Contraintes de rédaction : direct, factuel, pas d'introduction ni de
 conclusion, tirets simples uniquement. Si aucune offre n'atteint 50, dis-le
@@ -187,6 +218,10 @@ Marche à suivre, dans cet ordre :
 7. Republie ce fichier avec l'outil Artifact en passant le même `url`.
    Ne passe ni `capabilities` ni `contract` : les omettre conserve la
    déclaration existante de la page, la réécrire risquerait de la casser.
+   Le résultat peut afficher l'adresse sous une autre forme
+   (`https://claude.ai/artifact/WmRovnughBefHoPQe1Pgqi`) : c'est le même
+   artifact, vérifié le 2026-11-30 (l'ancienne URL y renvoie). Ce n'est
+   pas une recréation.
 
 Si la lecture ou la republication échoue, ne recrée **jamais** un artifact
 neuf : signale l'échec dans la notification finale et laisse l'existant en
@@ -243,7 +278,8 @@ fusionner la PR #N").
 **7. Notification**
 
 Termine par un message court : nombre d'offres à traiter aujourd'hui, nombre
-de lignes ajoutées au suivi, état des trois sources, confirmation du commit/
+de lignes ajoutées au suivi, état des deux sources (et avertissements
+éventuels), confirmation du commit/
 push (ou motif d'échec), et confirmation de la fusion de la pull request le
 cas échéant (ou motif d'échec — voir étape 6). Si zéro offre au-dessus de
 50, dis-le, ne crée pas de fichier synthèse et n'ajoute aucune ligne au
